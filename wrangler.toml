@@ -17,6 +17,8 @@ USER_TABLE     = "pengguna"
 # Pendaftaran mandiri (POST /daftar): "1" = buka, "0" = tutup. MAKS_COBA = batas percobaan ujian per peserta.
 DAFTAR_TERBUKA = "1"
 MAKS_COBA      = "3"
+# Verifikasi publik memakai TOKEN acak (sertifikat.token). "1" = nomor (SLS-2026-001) juga diterima; nomor berurutan mudah dicacah, biarkan "0" kecuali perlu.
+VERIFIKASI_NOMOR = "0"
 # Kolom yang tidak pernah dikirim ke klien dan tidak boleh ditulis langsung (password diisi lewat field "sandi")
 HIDDEN_COLS    = "sandi_salt,sandi_hash"
 # Hak akses per peran, ditegakkan di server. "kolom=uid|pid" = hanya baris milik akun (uid = id pengguna, pid = id peserta tertaut)

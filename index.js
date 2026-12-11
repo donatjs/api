@@ -12,6 +12,9 @@
  *   POST   /:table              → insert baris baru
  *   PUT    /:table/:id          → update baris
  *   DELETE /:table/:id          → hapus baris
+ *   GET    /verifikasi/:token   → publik: cek keaslian sertifikat (token acak; nomor hanya bila VERIFIKASI_NOMOR="1")
+ *   GET    /profil/:slug        → publik: profil peserta yang diaktifkan sendiri + sertifikat terbit
+ *   PUT    /saya/publik         → peserta (login): aktif/nonaktifkan profil publik sendiri
  *
  * Config wajib di wrangler.toml:
  *   [vars]
@@ -282,6 +285,7 @@ async function handleCrud(request, env, table, id) {
   // validasi isi body: hanya kolom nyata, bukan kolom tersembunyi; "sandi" → hash (tabel pengguna saja)
   const prepare = async (body, creating) => {
     delete body.id;
+    if (table === "sertifikat") delete body.token; // token verifikasi dibuat server, tidak bisa diubah klien
     for (const k of Object.keys(body)) {
       if (!cols.includes(k) && !(k === "sandi" && table === (env.USER_TABLE || "pengguna"))) return `Kolom tidak dikenal: ${k}`;
       if (hidden.includes(k)) return `Kolom tidak dikenal: ${k}`;
@@ -322,6 +326,7 @@ async function handleCrud(request, env, table, id) {
     if (!Object.keys(body).length) return err("Body tidak boleh kosong");
     const bad = await prepare(body, true);
     if (bad) return err(bad);
+    if (table === "sertifikat") body.token = randHex(12);
     const newId = await db.insert(env.DB, table, body);
     return ok({ id: newId }, { status: 201 });
   }
@@ -345,6 +350,89 @@ async function handleCrud(request, env, table, id) {
 }
 
 // ─────────────────────────────────────────────
+// 7b. ENDPOINT PUBLIK: verifikasi sertifikat, profil peserta, dan PUT /saya/publik
+//     Tabel pendukung dari migrasi-1.sql (sertifikat.token, peserta.slug/publik, batas_laju).
+// ─────────────────────────────────────────────
+
+const randHex = (n) => toHex(crypto.getRandomValues(new Uint8Array(n)));
+const segmen  = (s) => { try { return decodeURIComponent(s || "").trim(); } catch { return ""; } };
+const slugify = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase()
+  .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30) || "peserta";
+const noStore = (res) => { res.headers.set("Cache-Control", "no-store"); return res; };
+
+// Pembatas laju per IP (jendela tetap). true = melebihi batas.
+async function terlaluBanyak(request, env, bucket, max = 30, detik = 60) {
+  const ip = request.headers.get("CF-Connecting-IP") || "anon";
+  const jendela = Math.floor(Date.now() / 1000 / detik);
+  const row = await env.DB.prepare(
+    `INSERT INTO batas_laju (kunci, jendela, n) VALUES (?, ?, 1)
+       ON CONFLICT(kunci) DO UPDATE SET
+         n = CASE WHEN jendela = excluded.jendela THEN n + 1 ELSE 1 END,
+         jendela = excluded.jendela
+       RETURNING n`
+  ).bind(`${bucket}:${ip}`, jendela).first();
+  return !!row && row.n > max;
+}
+
+async function handleVerifikasi(request, env, kode) {
+  if (request.method !== "GET") return err("Method not allowed", 405);
+  kode = segmen(kode);
+  if (!kode || kode.length > 64) return notFound("Sertifikat tidak ditemukan");
+  if (await terlaluBanyak(request, env, "v")) return err("Terlalu banyak permintaan. Coba lagi sebentar lagi.", 429);
+  // Utama: token acak (tidak bisa ditebak). Nomor berurutan hanya bila dibuka eksplisit, karena memudahkan pencacahan nama pemegang.
+  const lewatNomor = env.VERIFIKASI_NOMOR === "1";
+  const row = await env.DB.prepare(
+    `SELECT s.nomor, s.tgl, s.status, p.nama AS peserta, u.nama AS ujian
+       FROM sertifikat s
+       JOIN peserta p ON p.id = s.peserta_id
+       JOIN ujian   u ON u.id = s.ujian_id
+      WHERE (s.token <> '' AND s.token = ?)${lewatNomor ? " OR s.nomor = ?" : ""}
+      LIMIT 1`
+  ).bind(...(lewatNomor ? [kode.toLowerCase(), kode.toUpperCase()] : [kode.toLowerCase()])).first();
+  return row ? noStore(ok(row)) : notFound("Sertifikat tidak ditemukan");
+}
+
+async function handleProfil(request, env, slug) {
+  if (request.method !== "GET") return err("Method not allowed", 405);
+  slug = segmen(slug).toLowerCase();
+  if (!slug || slug.length > 64) return notFound("Profil tidak tersedia");
+  if (await terlaluBanyak(request, env, "p")) return err("Terlalu banyak permintaan. Coba lagi sebentar lagi.", 429);
+  const p = await env.DB.prepare(
+    "SELECT id, nama FROM peserta WHERE slug = ? AND slug <> '' AND publik = 'Ya' AND status = 'Aktif' LIMIT 1"
+  ).bind(slug).first();
+  if (!p) return notFound("Profil tidak tersedia");
+  const { results } = await env.DB.prepare(
+    `SELECT s.nomor, s.tgl, s.token, u.nama AS ujian
+       FROM sertifikat s JOIN ujian u ON u.id = s.ujian_id
+      WHERE s.peserta_id = ? AND s.status = 'Terbit' AND s.token <> ''
+      ORDER BY s.tgl DESC, s.id DESC`
+  ).bind(p.id).all();
+  return noStore(ok({ nama: p.nama, sertifikat: results }));
+}
+
+// Peserta (login) mengaktifkan / mematikan profil publiknya sendiri
+async function handleSaya(request, env, sub) {
+  if (sub !== "publik") return notFound();
+  if (request.method !== "PUT") return err("Method not allowed", 405);
+  const user = await authenticate(request, env.JWT_SECRET);
+  if (!user) return noAuth();
+  if (!user.pid) return err("Akun ini tidak tertaut ke data peserta", 403);
+  const body  = await request.json().catch(() => ({}));
+  const aktif = body.publik === true || body.publik === "Ya";
+  const p = await env.DB.prepare("SELECT id, nama, slug FROM peserta WHERE id = ?").bind(user.pid).first();
+  if (!p) return notFound("Peserta tidak ditemukan");
+  let slug = p.slug || "";
+  for (let i = 0; aktif && !slug && i < 5; i++) {
+    const calon = `${slugify(p.nama)}-${randHex(2)}`;
+    try { await env.DB.prepare("UPDATE peserta SET slug = ? WHERE id = ?").bind(calon, p.id).run(); slug = calon; }
+    catch (e) { if (!SQL_ERR.test(String(e && e.message))) throw e; }
+  }
+  if (aktif && !slug) return err("Gagal membuat alamat profil, coba lagi", 500);
+  await env.DB.prepare("UPDATE peserta SET publik = ? WHERE id = ?").bind(aktif ? "Ya" : "Tidak", p.id).run();
+  return ok({ publik: aktif, slug });
+}
+
+// ─────────────────────────────────────────────
 // 8. ROUTER UTAMA
 // ─────────────────────────────────────────────
 
@@ -354,6 +442,9 @@ function parseRoute(pathname) {
   // /products/42         → { type: "crud", table: "products", id: "42" }
   const parts = pathname.replace(/^\//, "").split("/");
   if (parts[0] === "auth") return { type: "auth" };
+  if (parts[0] === "verifikasi") return { type: "verifikasi", arg: parts.slice(1).join("/") };
+  if (parts[0] === "profil")     return { type: "profil",     arg: parts.slice(1).join("/") };
+  if (parts[0] === "saya")       return { type: "saya",       arg: parts[1] || "" };
   if (parts[0]) return { type: "crud", table: parts[0], id: parts[1] || null };
   return { type: "unknown" };
 }
@@ -397,6 +488,12 @@ export default {
     try {
       if (route.type === "auth")
         response = await handleAuth(request, env);
+      else if (route.type === "verifikasi")
+        response = await handleVerifikasi(request, env, route.arg);
+      else if (route.type === "profil")
+        response = await handleProfil(request, env, route.arg);
+      else if (route.type === "saya")
+        response = await handleSaya(request, env, route.arg);
       else if (route.type === "crud")
         response = await handleCrud(request, env, route.table, route.id);
       else
