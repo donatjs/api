@@ -2,6 +2,11 @@ name = "api"
 main = "index.js"
 compatibility_date = "2024-09-23"
 
+# Domain kustom Worker (zona donat.id harus ada di akun Cloudflare yang sama)
+routes = [
+  { pattern = "ocwapi.donat.id", custom_domain = true }
+]
+
 # JWT_SECRET sengaja TIDAK di sini. Isi sekali dengan:  wrangler secret put JWT_SECRET
 # (Worker menolak semua request bila JWT_SECRET belum diatur.)
 
