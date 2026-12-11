@@ -15,6 +15,8 @@
  *   GET    /verifikasi/:token   → publik: cek keaslian sertifikat (token acak; nomor hanya bila VERIFIKASI_NOMOR="1")
  *   GET    /profil/:slug        → publik: profil peserta yang diaktifkan sendiri + sertifikat terbit
  *   PUT    /saya/publik         → peserta (login): aktif/nonaktifkan profil publik sendiri
+ *   GET    /backup              → admin: unduh backup seluruh database (JSON)
+ *   POST   /restore?konfirmasi=ya → admin: pulihkan dari JSON backup (MENIMPA seluruh database)
  *
  * Config wajib di wrangler.toml:
  *   [vars]
@@ -433,6 +435,192 @@ async function handleSaya(request, env, sub) {
 }
 
 // ─────────────────────────────────────────────
+// 7c. BACKUP & RESTORE DATABASE (khusus peran admin)
+//     GET  /backup                    → unduh seluruh skema + data sebagai JSON
+//     POST /restore?konfirmasi=ya     → body = JSON hasil /backup; MENIMPA seluruh isi database
+//     Backup memuat semua tabel (termasuk hash sandi), jadi simpan berkasnya seperti rahasia.
+//     Data tabel batas_laju (pembatas laju sementara) tidak ikut dicadangkan.
+// ─────────────────────────────────────────────
+
+const BACKUP_VERSI    = 1;
+const BACKUP_LEWATI   = ["batas_laju"];   // skema ikut, isi tidak
+const RESTORE_CHUNK   = 50;               // baris per batch INSERT
+const NAMA_AMAN       = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const qi = (n) => `"${String(n).replace(/"/g, '""')}"`;
+
+const bytesKeB64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000)); return btoa(s); };
+const b64KeBytes = (b) => Uint8Array.from(atob(b), c => c.charCodeAt(0));
+// D1 mengembalikan BLOB sebagai array angka → simpan sebagai {"$blob": base64}
+const kodeNilai  = (v) => Array.isArray(v) ? { $blob: bytesKeB64(new Uint8Array(v)) } : v;
+const bacaNilai  = (v) => (v && typeof v === "object" && "$blob" in v) ? b64KeBytes(v.$blob) : v;
+
+async function buatBackup(env) {
+  const { results: objek } = await env.DB.prepare(
+    `SELECT type, name, tbl_name, sql FROM sqlite_master
+      WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'
+      ORDER BY rowid`
+  ).all();
+  const tabel = objek.filter(o => o.type === "table");
+  const lain  = objek.filter(o => o.type !== "table");
+
+  const data = {};
+  for (const t of tabel) {
+    const rows = [];
+    if (!BACKUP_LEWATI.includes(t.name)) {
+      for (let off = 0, hal = 1000; ; off += hal) {
+        let res;
+        try { res = await env.DB.prepare(`SELECT * FROM ${qi(t.name)} ORDER BY rowid LIMIT ${hal} OFFSET ${off}`).all(); }
+        catch { res = await env.DB.prepare(`SELECT * FROM ${qi(t.name)} LIMIT ${hal} OFFSET ${off}`).all(); } // tabel WITHOUT ROWID
+        for (const r of res.results) {
+          const o = {};
+          for (const [k, v] of Object.entries(r)) o[k] = kodeNilai(v);
+          rows.push(o);
+        }
+        if (res.results.length < hal) break;
+      }
+    }
+    data[t.name] = rows;
+  }
+
+  let urutan = [];
+  try { urutan = (await env.DB.prepare("SELECT name, seq FROM sqlite_sequence").all()).results; } catch { /* tanpa AUTOINCREMENT */ }
+
+  return {
+    versi: BACKUP_VERSI,
+    dibuat: new Date().toISOString(),
+    database: "ocw",
+    skema: {
+      tabel: tabel.map(t => ({ nama: t.name, sql: t.sql })),
+      lain:  lain.map(o => ({ jenis: o.type, nama: o.name, sql: o.sql })),
+    },
+    urutan,
+    data,
+  };
+}
+
+// Urutkan tabel supaya tabel yang dirujuk (REFERENCES) dibuat dan diisi lebih dulu
+function urutTabel(tabel) {
+  const nama = new Set(tabel.map(t => t.nama));
+  const peta = new Map(tabel.map(t => [t.nama, t]));
+  const hasil = [], status = new Map();
+  const kunjung = (n) => {
+    if (status.get(n)) return;
+    status.set(n, 1);
+    for (const m of peta.get(n).sql.matchAll(/REFERENCES\s+["`\[]?([A-Za-z_][A-Za-z0-9_]*)/gi)) {
+      if (m[1] !== n && nama.has(m[1])) kunjung(m[1]);
+    }
+    hasil.push(peta.get(n));
+  };
+  tabel.forEach(t => kunjung(t.nama));
+  return hasil;
+}
+
+// Validasi menyeluruh SEBELUM ada yang dihapus, supaya berkas rusak tidak mengosongkan database
+function periksaBackup(b) {
+  if (!b || b.versi !== BACKUP_VERSI || !b.skema || !Array.isArray(b.skema.tabel) || !Array.isArray(b.skema.lain) || !b.data || typeof b.data !== "object")
+    return "Format backup tidak valid";
+  if (!b.skema.tabel.length) return "Backup tidak berisi tabel";
+  const nama = new Set();
+  for (const t of b.skema.tabel) {
+    if (!t || !NAMA_AMAN.test(t.nama || "") || /^(sqlite_|_cf_)/i.test(t.nama)) return `Nama tabel tidak valid: ${t && t.nama}`;
+    if (!/^\s*CREATE\s+TABLE\s/i.test(t.sql || "") || String(t.sql).includes(";\n")) return `SQL tabel tidak valid: ${t.nama}`;
+    nama.add(t.nama);
+  }
+  for (const o of b.skema.lain) {
+    if (!o || !NAMA_AMAN.test(o.nama || "") || !/^\s*CREATE\s+(UNIQUE\s+INDEX|INDEX|VIEW|TRIGGER)\s/i.test(o.sql || "")) return `Objek skema tidak valid: ${o && o.nama}`;
+  }
+  for (const [tb, rows] of Object.entries(b.data)) {
+    if (!nama.has(tb)) return `Data untuk tabel yang tidak ada di skema: ${tb}`;
+    if (!Array.isArray(rows)) return `Data tabel ${tb} harus berupa daftar baris`;
+    for (const r of rows) {
+      if (!r || typeof r !== "object") return `Baris tidak valid di tabel ${tb}`;
+      for (const k of Object.keys(r)) if (!NAMA_AMAN.test(k)) return `Nama kolom tidak valid di tabel ${tb}: ${k}`;
+    }
+  }
+  return null;
+}
+
+async function pulihkan(env, b) {
+  const d1 = env.DB;
+  const defer = () => d1.prepare("PRAGMA defer_foreign_keys = true");
+  const tabel = urutTabel(b.skema.tabel);
+
+  // 1. hapus semua objek lama (view, trigger, tabel; index ikut terhapus bersama tabel)
+  const { results: lama } = await d1.prepare(
+    `SELECT type, name FROM sqlite_master
+      WHERE type IN ('view','trigger','table') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'`
+  ).all();
+  const urutHapus = { view: 0, trigger: 1, table: 2 };
+  const hapus = lama.sort((a, c) => urutHapus[a.type] - urutHapus[c.type])
+    .map(o => d1.prepare(`DROP ${o.type.toUpperCase()} IF EXISTS ${qi(o.name)}`));
+  if (hapus.length) await d1.batch([defer(), ...hapus]);
+
+  // 2. buat tabel
+  await d1.batch([defer(), ...tabel.map(t => d1.prepare(t.sql))]);
+
+  // 3. isi data
+  let baris = 0;
+  for (const t of tabel) {
+    const rows = (b.data[t.nama] || []).filter(r => Object.keys(r).length);
+    for (let i = 0; i < rows.length; i += RESTORE_CHUNK) {
+      const stmts = rows.slice(i, i + RESTORE_CHUNK).map(r => {
+        const k = Object.keys(r);
+        return d1.prepare(`INSERT INTO ${qi(t.nama)} (${k.map(qi).join(",")}) VALUES (${k.map(() => "?").join(",")})`)
+          .bind(...k.map(c => bacaNilai(r[c])));
+      });
+      await d1.batch([defer(), ...stmts]);
+      baris += stmts.length;
+    }
+  }
+
+  // 4. index, view, trigger
+  const urutLain = { INDEX: 0, "UNIQUE INDEX": 0, VIEW: 1, TRIGGER: 2 };
+  const lain = [...b.skema.lain].sort((a, c) => (urutLain[String(a.jenis).toUpperCase()] ?? 9) - (urutLain[String(c.jenis).toUpperCase()] ?? 9));
+  if (lain.length) await d1.batch(lain.map(o => d1.prepare(o.sql)));
+
+  // 5. pulihkan penghitung AUTOINCREMENT (agar id baru tidak memakai ulang id lama); tidak fatal bila ditolak
+  for (const s of Array.isArray(b.urutan) ? b.urutan : []) {
+    if (!s || !NAMA_AMAN.test(s.name || "") || !Number.isFinite(Number(s.seq))) continue;
+    try {
+      await d1.batch([
+        d1.prepare("DELETE FROM sqlite_sequence WHERE name = ?").bind(s.name),
+        d1.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)").bind(s.name, Number(s.seq)),
+      ]);
+    } catch { /* abaikan */ }
+  }
+  return { tabel: tabel.length, baris };
+}
+
+async function handleBackup(request, env, aksi) {
+  const user = await authenticate(request, env.JWT_SECRET);
+  if (!user) return noAuth();
+  if (user.role !== "admin") return err("Forbidden", 403);
+
+  if (aksi === "backup") {
+    if (request.method !== "GET") return err("Method not allowed", 405);
+    const b = await buatBackup(env);
+    const res = new Response(JSON.stringify(b), {
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": `attachment; filename="backup-ocw-${b.dibuat.slice(0, 19).replace(/[:T]/g, "-")}.json"`,
+        "Cache-Control": "no-store",
+      },
+    });
+    return res;
+  }
+
+  // restore
+  if (request.method !== "POST") return err("Method not allowed", 405);
+  if (new URL(request.url).searchParams.get("konfirmasi") !== "ya")
+    return err("Restore menimpa seluruh database. Tambahkan ?konfirmasi=ya untuk melanjutkan.", 400);
+  const body = await request.json().catch(() => null);
+  const bad = periksaBackup(body);
+  if (bad) return err(bad, 400);
+  const hasil = await pulihkan(env, body);
+  return ok(hasil);
+}
+
+// ─────────────────────────────────────────────
 // 8. ROUTER UTAMA
 // ─────────────────────────────────────────────
 
@@ -445,6 +633,7 @@ function parseRoute(pathname) {
   if (parts[0] === "verifikasi") return { type: "verifikasi", arg: parts.slice(1).join("/") };
   if (parts[0] === "profil")     return { type: "profil",     arg: parts.slice(1).join("/") };
   if (parts[0] === "saya")       return { type: "saya",       arg: parts[1] || "" };
+  if (parts[0] === "backup" || parts[0] === "restore") return { type: "backup", arg: parts[0] };
   if (parts[0]) return { type: "crud", table: parts[0], id: parts[1] || null };
   return { type: "unknown" };
 }
@@ -458,6 +647,7 @@ function withCors(response) {
   res.headers.set("Access-Control-Allow-Origin", "*");
   res.headers.set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
   res.headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  res.headers.set("Access-Control-Expose-Headers", "Content-Disposition");
   return res;
 }
 
@@ -494,6 +684,8 @@ export default {
         response = await handleProfil(request, env, route.arg);
       else if (route.type === "saya")
         response = await handleSaya(request, env, route.arg);
+      else if (route.type === "backup")
+        response = await handleBackup(request, env, route.arg);
       else if (route.type === "crud")
         response = await handleCrud(request, env, route.table, route.id);
       else
