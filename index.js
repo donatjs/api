@@ -15,6 +15,13 @@
  *   GET    /verifikasi/:token   → publik: cek keaslian sertifikat (token acak; nomor hanya bila VERIFIKASI_NOMOR="1")
  *   GET    /profil/:slug        → publik: profil peserta yang diaktifkan sendiri + sertifikat terbit
  *   PUT    /saya/publik         → peserta (login): aktif/nonaktifkan profil publik sendiri
+ *   GET    /katalog             → publik: bagian, modul terbit, dan ujian yang dibuka
+ *   POST   /daftar              → publik: pendaftaran mandiri mahasiswa (bila DAFTAR_TERBUKA="1")
+ *   GET    /belajar/:modul      → login: isi materi modul terbit
+ *   POST   /belajar/:modul/selesai → mahasiswa: tandai modul selesai
+ *   POST   /tes/mulai/:ujian    → mahasiswa: mulai/lanjutkan ujian (soal tanpa kunci jawaban)
+ *   POST   /tes/kirim/:percobaan → mahasiswa: kirim jawaban; dinilai server; lulus = sertifikat terbit otomatis
+ *   GET    /saya/ringkas        → mahasiswa: progres belajar, hasil, sertifikat, jumlah percobaan
  *   GET    /backup              → admin: unduh backup seluruh database (JSON)
  *   POST   /restore?konfirmasi=ya → admin: pulihkan dari JSON backup (MENIMPA seluruh database)
  *
@@ -414,10 +421,14 @@ async function handleProfil(request, env, slug) {
 
 // Peserta (login) mengaktifkan / mematikan profil publiknya sendiri
 async function handleSaya(request, env, sub) {
-  if (sub !== "publik") return notFound();
-  if (request.method !== "PUT") return err("Method not allowed", 405);
+  if (sub !== "publik" && sub !== "ringkas") return notFound();
   const user = await authenticate(request, env.JWT_SECRET);
   if (!user) return noAuth();
+  if (sub === "ringkas") {
+    if (request.method !== "GET") return err("Method not allowed", 405);
+    return ringkasSaya(env, user);
+  }
+  if (request.method !== "PUT") return err("Method not allowed", 405);
   if (!user.pid) return err("Akun ini tidak tertaut ke data peserta", 403);
   const body  = await request.json().catch(() => ({}));
   const aktif = body.publik === true || body.publik === "Ya";
@@ -432,6 +443,250 @@ async function handleSaya(request, env, sub) {
   if (aktif && !slug) return err("Gagal membuat alamat profil, coba lagi", 500);
   await env.DB.prepare("UPDATE peserta SET publik = ? WHERE id = ?").bind(aktif ? "Ya" : "Tidak", p.id).run();
   return ok({ publik: aktif, slug });
+}
+
+// ─────────────────────────────────────────────
+// 7d. KATALOG, BELAJAR, UJIAN, PENDAFTARAN
+//     Tabel pendukung dari migrasi-2.sql (materi, progres, percobaan). Tabel ini TIDAK ada di
+//     ALLOWED_TABLES kecuali materi (dosen/admin), sehingga klien tidak bisa menulis progres,
+//     percobaan, atau nilai sendiri. Kunci jawaban tidak pernah dikirim ke klien.
+// ─────────────────────────────────────────────
+
+const hariIni   = (env) => new Intl.DateTimeFormat("en-CA", { timeZone: env.ZONA || "Asia/Jakarta" }).format(new Date()); // YYYY-MM-DD
+const nowSec    = () => Math.floor(Date.now() / 1000);
+const menitUjian = (env) => Math.max(1, parseInt(env.UJIAN_MENIT, 10) || 60);
+const maksCoba   = (env) => Math.max(1, parseInt(env.MAKS_COBA, 10) || 3);
+const GRACE_DETIK = 60; // toleransi jaringan saat mengirim jawaban
+
+function acak(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+async function handleKatalog(request, env) {
+  if (request.method !== "GET") return err("Method not allowed", 405);
+  if (await terlaluBanyak(request, env, "k", 60)) return err("Terlalu banyak permintaan. Coba lagi sebentar lagi.", 429);
+  const [bagian, modul, ujian] = await Promise.all([
+    env.DB.prepare("SELECT id, kode, nama FROM bagian WHERE status = 'Aktif' ORDER BY urutan, id").all(),
+    env.DB.prepare("SELECT id, kode, nama, bagian_id, pertemuan, durasi, ringkasan FROM modul WHERE status = 'Terbit' ORDER BY pertemuan, id").all(),
+    env.DB.prepare(
+      `SELECT u.id, u.kode, u.nama, u.jenis, u.mulai, u.passing,
+              (SELECT COUNT(*) FROM soal s WHERE s.ujian_id = u.id AND s.status = 'Aktif') AS jumlah_soal
+         FROM ujian u WHERE u.status = 'Dibuka' ORDER BY u.mulai, u.id`).all(),
+  ]);
+  const data = bagian.results
+    .map(b => ({ ...b, modul: modul.results.filter(m => m.bagian_id === b.id) }))
+    .filter(b => b.modul.length);
+  return ok({ bagian: data, ujian: ujian.results, maks_coba: maksCoba(env), menit: menitUjian(env) });
+}
+
+async function handleDaftar(request, env) {
+  if (request.method !== "POST") return err("Method not allowed", 405);
+  if (env.DAFTAR_TERBUKA !== "1") return err("Pendaftaran mandiri ditutup. Hubungi administrator.", 403);
+  if (await terlaluBanyak(request, env, "d", 5, 600)) return err("Terlalu banyak percobaan pendaftaran. Coba lagi nanti.", 429);
+  const b = await request.json().catch(() => ({}));
+  const nama = String(b.nama ?? "").trim(), email = String(b.email ?? "").trim().toLowerCase();
+  const nim = String(b.nim ?? "").trim(), sandi = String(b.password ?? "");
+  if (!nama || nama.length > 100) return err("Nama wajib diisi (maksimal 100 karakter)");
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) return err("Email tidak valid");
+  if (!nim || nim.length > 30) return err("NIM wajib diisi (maksimal 30 karakter)");
+  if (!PASS_RE.test(sandi)) return err("Password minimal 8 karakter, berisi huruf dan angka");
+  const salt = newSalt(), hash = await hashPassword(sandi, salt);
+  try {
+    // satu transaksi: gagal di salah satu = tidak ada yang tersimpan
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO peserta (nim, nama, email) VALUES (?, ?, ?)").bind(nim, nama, email),
+      env.DB.prepare(
+        "INSERT INTO pengguna (nama, email, peran, peserta_id, sandi_salt, sandi_hash) VALUES (?, ?, 'mahasiswa', (SELECT id FROM peserta WHERE nim = ?), ?, ?)"
+      ).bind(nama, email, nim, salt, hash),
+    ]);
+  } catch (e) {
+    if (SQL_ERR.test(String(e && e.message))) return err("NIM atau email sudah terdaftar", 409);
+    throw e;
+  }
+  return ok({ dibuat: true });
+}
+
+async function handleBelajar(request, env, arg) {
+  const user = await authenticate(request, env.JWT_SECRET);
+  if (!user) return noAuth();
+  const [idStr, aksi] = String(arg || "").split("/");
+  const id = parseInt(idStr, 10);
+  if (!Number.isInteger(id)) return notFound();
+  const mhs = user.role === "mahasiswa";
+  const m = await env.DB.prepare(
+    "SELECT id, kode, nama, bagian_id, pertemuan, durasi, ringkasan, status FROM modul WHERE id = ?").bind(id).first();
+  if (!m || (mhs && m.status !== "Terbit")) return notFound("Modul tidak ditemukan"); // dosen/admin boleh pratinjau Draft
+
+  if (!aksi && request.method === "GET") {
+    const mt = await env.DB.prepare("SELECT isi FROM materi WHERE modul_id = ?").bind(id).first();
+    const selesai = user.pid
+      ? !!(await env.DB.prepare("SELECT 1 AS x FROM progres WHERE peserta_id = ? AND modul_id = ?").bind(user.pid, id).first())
+      : false;
+    const { results } = await env.DB.prepare("SELECT id, nama FROM modul WHERE status = 'Terbit' ORDER BY pertemuan, id").all();
+    const i = results.findIndex(x => x.id === id);
+    return noStore(ok({
+      modul: m, isi: mt ? mt.isi : "", selesai,
+      sebelum: i > 0 ? results[i - 1] : null,
+      berikut: i >= 0 && i < results.length - 1 ? results[i + 1] : null,
+    }));
+  }
+  if (aksi === "selesai" && request.method === "POST") {
+    if (!user.pid) return err("Akun ini tidak tertaut ke data peserta", 403);
+    await env.DB.prepare("INSERT OR IGNORE INTO progres (peserta_id, modul_id, tgl) VALUES (?, ?, ?)")
+      .bind(user.pid, id, hariIni(env)).run();
+    return ok({ selesai: true });
+  }
+  return err("Method not allowed", 405);
+}
+
+async function handleTes(request, env, arg) {
+  if (request.method !== "POST") return err("Method not allowed", 405);
+  const user = await authenticate(request, env.JWT_SECRET);
+  if (!user) return noAuth();
+  if (!user.pid) return err("Hanya akun mahasiswa yang dapat mengerjakan ujian", 403);
+  const [aksi, idStr] = String(arg || "").split("/");
+  const id = parseInt(idStr, 10);
+  if (!Number.isInteger(id)) return notFound();
+  if (aksi === "mulai") return tesMulai(env, user, id);
+  if (aksi === "kirim") return tesKirim(request, env, user, id);
+  return notFound();
+}
+
+async function tesMulai(env, user, ujianId) {
+  const u = await env.DB.prepare("SELECT id, kode, nama, jenis, passing, status FROM ujian WHERE id = ?").bind(ujianId).first();
+  if (!u) return notFound("Ujian tidak ditemukan");
+  if (u.status !== "Dibuka") return err("Ujian belum dibuka atau sudah selesai", 409);
+  const lulus = await env.DB.prepare(
+    "SELECT 1 AS x FROM hasil WHERE peserta_id = ? AND ujian_id = ? AND status = 'Lulus' LIMIT 1").bind(user.pid, ujianId).first();
+  if (lulus) return err("Anda sudah lulus ujian ini", 409);
+
+  const batas = menitUjian(env) * 60, sekarang = nowSec();
+  let perc = await env.DB.prepare(
+    "SELECT id, mulai, soal FROM percobaan WHERE peserta_id = ? AND ujian_id = ? AND selesai IS NULL ORDER BY id DESC LIMIT 1"
+  ).bind(user.pid, ujianId).first();
+  if (perc && sekarang > perc.mulai + batas) { // kedaluwarsa tanpa dikirim: tutup, tetap dihitung sebagai percobaan terpakai
+    await env.DB.prepare("UPDATE percobaan SET selesai = ? WHERE id = ?").bind(sekarang, perc.id).run();
+    perc = null;
+  }
+  if (!perc) {
+    const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM percobaan WHERE peserta_id = ? AND ujian_id = ?")
+      .bind(user.pid, ujianId).first("n");
+    if (n >= maksCoba(env)) return err(`Batas ${maksCoba(env)} percobaan sudah habis. Hubungi dosen pengampu.`, 403);
+    const { results } = await env.DB.prepare("SELECT id FROM soal WHERE ujian_id = ? AND status = 'Aktif' ORDER BY id").bind(ujianId).all();
+    if (!results.length) return err("Ujian ini belum memiliki soal aktif", 409);
+    const ids = acak(results.map(r => r.id));
+    const r = await env.DB.prepare("INSERT INTO percobaan (ujian_id, peserta_id, mulai, soal) VALUES (?, ?, ?, ?)")
+      .bind(ujianId, user.pid, sekarang, JSON.stringify(ids)).run();
+    perc = { id: r.meta.last_row_id, mulai: sekarang, soal: JSON.stringify(ids) };
+  }
+  const ke = await env.DB.prepare("SELECT COUNT(*) AS n FROM percobaan WHERE peserta_id = ? AND ujian_id = ?")
+    .bind(user.pid, ujianId).first("n");
+  const { results: rows } = await env.DB.prepare(
+    "SELECT id, pertanyaan, opsi_a, opsi_b, opsi_c, opsi_d FROM soal WHERE ujian_id = ?").bind(ujianId).all();
+  const peta = new Map(rows.map(r => [r.id, r]));
+  let ids = []; try { ids = JSON.parse(perc.soal); } catch { ids = []; }
+  const soal = ids.filter(i => peta.has(i)).map(i => {
+    const r = peta.get(i);
+    return { id: r.id, pertanyaan: r.pertanyaan, opsi: { A: r.opsi_a, B: r.opsi_b, C: r.opsi_c, D: r.opsi_d } };
+  });
+  return noStore(ok({
+    percobaan_id: perc.id,
+    ujian: { id: u.id, nama: u.nama, jenis: u.jenis, passing: Number(u.passing) },
+    sisa_detik: Math.max(0, perc.mulai + batas - sekarang),
+    percobaan_ke: ke, maks: maksCoba(env), soal,
+  }));
+}
+
+async function tesKirim(request, env, user, percId) {
+  const body = await request.json().catch(() => ({}));
+  const jw = body && typeof body.jawaban === "object" && body.jawaban ? body.jawaban : {};
+  const perc = await env.DB.prepare(
+    "SELECT id, ujian_id, mulai, selesai, soal FROM percobaan WHERE id = ? AND peserta_id = ?").bind(percId, user.pid).first();
+  if (!perc) return notFound("Percobaan tidak ditemukan");
+  if (perc.selesai) return err("Jawaban untuk percobaan ini sudah dikirim", 409);
+  const sekarang = nowSec();
+  if (sekarang > perc.mulai + menitUjian(env) * 60 + GRACE_DETIK) {
+    await env.DB.prepare("UPDATE percobaan SET selesai = ? WHERE id = ? AND selesai IS NULL").bind(sekarang, perc.id).run();
+    return err("Waktu ujian sudah habis", 410);
+  }
+  const ujian = await env.DB.prepare("SELECT id, nama, passing, status FROM ujian WHERE id = ?").bind(perc.ujian_id).first();
+  if (!ujian || ujian.status !== "Dibuka") return err("Ujian sudah ditutup", 409);
+
+  // klaim atomik: hanya satu pengiriman yang bisa menutup percobaan ini
+  const klaim = await env.DB.prepare("UPDATE percobaan SET selesai = ? WHERE id = ? AND selesai IS NULL").bind(sekarang, perc.id).run();
+  if (!klaim.meta || !klaim.meta.changes) return err("Jawaban untuk percobaan ini sudah dikirim", 409);
+
+  try {
+    let ids = []; try { ids = JSON.parse(perc.soal); } catch { ids = []; }
+    const { results } = await env.DB.prepare("SELECT id, kunci FROM soal WHERE ujian_id = ?").bind(perc.ujian_id).all();
+    const kunci = new Map(results.map(r => [r.id, r.kunci]));
+    const detail = ids.filter(i => kunci.has(i)).map(i => ({ id: i, benar: String(jw[i] ?? "").toUpperCase() === kunci.get(i) }));
+    const total = detail.length, benar = detail.filter(x => x.benar).length;
+    const nilai = total ? Math.round(benar * 100 / total) : 0;
+    const lulus = total > 0 && nilai >= Number(ujian.passing);
+    const tgl = hariIni(env);
+
+    const stmts = [
+      env.DB.prepare("INSERT INTO hasil (ujian_id, nama, peserta_id, tgl, nilai, status) VALUES (?, 'Hasil ujian', ?, ?, ?, ?)")
+        .bind(perc.ujian_id, user.pid, tgl, nilai, lulus ? "Lulus" : "Remedial"),
+    ];
+    if (lulus) {
+      // Sertifikat otomatis, satu per (peserta, ujian). Nomor SLS-TAHUN-NNN dihitung di dalam transaksi yang sama.
+      // Bila sertifikat sudah ada (termasuk yang Dicabut) tidak dibuat lagi.
+      const tahun = tgl.slice(0, 4);
+      stmts.push(env.DB.prepare(
+        `INSERT INTO sertifikat (nomor, nama, peserta_id, ujian_id, nilai, tgl, status, keterangan, token)
+         SELECT n, n, ?, ?, ?, ?, 'Terbit', '', ?
+           FROM (SELECT 'SLS-' || ? || '-' || printf('%03d', COALESCE(MAX(CAST(substr(nomor, 10) AS INTEGER)), 0) + 1) AS n
+                   FROM sertifikat WHERE nomor LIKE ?)
+          WHERE NOT EXISTS (SELECT 1 FROM sertifikat WHERE peserta_id = ? AND ujian_id = ?)`
+      ).bind(user.pid, perc.ujian_id, nilai, tgl, randHex(12), tahun, `SLS-${tahun}-%`, user.pid, perc.ujian_id));
+    }
+    await env.DB.batch(stmts);
+
+    let sert = null;
+    if (lulus) {
+      const row = await env.DB.prepare(
+        "SELECT nomor, token, status FROM sertifikat WHERE peserta_id = ? AND ujian_id = ? ORDER BY id LIMIT 1"
+      ).bind(user.pid, perc.ujian_id).first();
+      if (row && row.status === "Terbit") sert = { nomor: row.nomor, token: row.token };
+    }
+    const ke = await env.DB.prepare("SELECT COUNT(*) AS n FROM percobaan WHERE peserta_id = ? AND ujian_id = ?")
+      .bind(user.pid, perc.ujian_id).first("n");
+    return noStore(ok({
+      nilai, benar, total, passing: Number(ujian.passing), lulus, status: lulus ? "Lulus" : "Remedial",
+      sertifikat: sert, percobaan_ke: ke, sisa_percobaan: Math.max(0, maksCoba(env) - ke), detail,
+    }));
+  } catch (e) {
+    // gagal menyimpan: buka lagi percobaan ini agar peserta bisa mengirim ulang
+    await env.DB.prepare("UPDATE percobaan SET selesai = NULL WHERE id = ?").bind(perc.id).run();
+    throw e;
+  }
+}
+
+async function ringkasSaya(env, user) {
+  if (!user.pid) return noStore(ok({ modul_selesai: [], hasil: [], sertifikat: [], percobaan: {} }));
+  const [pr, ha, se, pe] = await Promise.all([
+    env.DB.prepare("SELECT modul_id FROM progres WHERE peserta_id = ?").bind(user.pid).all(),
+    env.DB.prepare(
+      `SELECT h.ujian_id, u.nama AS ujian, h.nilai, h.status, h.tgl FROM hasil h JOIN ujian u ON u.id = h.ujian_id
+        WHERE h.peserta_id = ? ORDER BY h.tgl DESC, h.id DESC`).bind(user.pid).all(),
+    env.DB.prepare(
+      `SELECT s.ujian_id, s.nomor, s.token, s.tgl, s.status, s.nilai, u.nama AS ujian FROM sertifikat s JOIN ujian u ON u.id = s.ujian_id
+        WHERE s.peserta_id = ? ORDER BY s.tgl DESC, s.id DESC`).bind(user.pid).all(),
+    env.DB.prepare(
+      `SELECT ujian_id, COUNT(*) AS n,
+              SUM(CASE WHEN selesai IS NULL AND mulai + ? > ? THEN 1 ELSE 0 END) AS buka
+         FROM percobaan WHERE peserta_id = ? GROUP BY ujian_id`).bind(menitUjian(env) * 60, nowSec(), user.pid).all(),
+  ]);
+  const percobaan = {};
+  for (const r of pe.results) percobaan[r.ujian_id] = { n: r.n, buka: r.buka || 0 };
+  return noStore(ok({ modul_selesai: pr.results.map(r => r.modul_id), hasil: ha.results, sertifikat: se.results, percobaan }));
 }
 
 // ─────────────────────────────────────────────
@@ -633,6 +888,10 @@ function parseRoute(pathname) {
   if (parts[0] === "verifikasi") return { type: "verifikasi", arg: parts.slice(1).join("/") };
   if (parts[0] === "profil")     return { type: "profil",     arg: parts.slice(1).join("/") };
   if (parts[0] === "saya")       return { type: "saya",       arg: parts[1] || "" };
+  if (parts[0] === "katalog")    return { type: "katalog" };
+  if (parts[0] === "daftar")     return { type: "daftar" };
+  if (parts[0] === "belajar")    return { type: "belajar",    arg: parts.slice(1).join("/") };
+  if (parts[0] === "tes")        return { type: "tes",        arg: parts.slice(1).join("/") };
   if (parts[0] === "backup" || parts[0] === "restore") return { type: "backup", arg: parts[0] };
   if (parts[0]) return { type: "crud", table: parts[0], id: parts[1] || null };
   return { type: "unknown" };
@@ -684,6 +943,14 @@ export default {
         response = await handleProfil(request, env, route.arg);
       else if (route.type === "saya")
         response = await handleSaya(request, env, route.arg);
+      else if (route.type === "katalog")
+        response = await handleKatalog(request, env);
+      else if (route.type === "daftar")
+        response = await handleDaftar(request, env);
+      else if (route.type === "belajar")
+        response = await handleBelajar(request, env, route.arg);
+      else if (route.type === "tes")
+        response = await handleTes(request, env, route.arg);
       else if (route.type === "backup")
         response = await handleBackup(request, env, route.arg);
       else if (route.type === "crud")

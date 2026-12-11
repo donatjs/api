@@ -11,12 +11,15 @@ routes = [
 # (Worker menolak semua request bila JWT_SECRET belum diatur.)
 
 [vars]
-ALLOWED_TABLES = "pengguna,bagian,modul,peserta,ujian,soal,hasil,sertifikat"
+ALLOWED_TABLES = "pengguna,bagian,modul,peserta,ujian,soal,hasil,sertifikat,materi"
 # Login: POST /auth/login {email, password} membaca tabel ini (kolom email, peran, peserta_id, status, sandi_salt, sandi_hash)
 USER_TABLE     = "pengguna"
 # Pendaftaran mandiri (POST /daftar): "1" = buka, "0" = tutup. MAKS_COBA = batas percobaan ujian per peserta.
 DAFTAR_TERBUKA = "1"
 MAKS_COBA      = "3"
+# Durasi ujian (menit, dihitung server) dan zona waktu untuk tanggal hasil/sertifikat
+UJIAN_MENIT    = "60"
+ZONA           = "Asia/Jakarta"
 # Verifikasi publik memakai TOKEN acak (sertifikat.token). "1" = nomor (SLS-2026-001) juga diterima; nomor berurutan mudah dicacah, biarkan "0" kecuali perlu.
 VERIFIKASI_NOMOR = "0"
 # Kolom yang tidak pernah dikirim ke klien dan tidak boleh ditulis langsung (password diisi lewat field "sandi")
@@ -24,7 +27,7 @@ HIDDEN_COLS    = "sandi_salt,sandi_hash"
 # Hak akses per peran, ditegakkan di server. "kolom=uid|pid" = hanya baris milik akun (uid = id pengguna, pid = id peserta tertaut)
 ACL = '''
 {"admin":"*",
- "dosen":{"read":{"*":"*","pengguna":"id=uid"},"write":["bagian","modul","peserta","ujian","soal","hasil","sertifikat"]},
+ "dosen":{"read":{"*":"*","pengguna":"id=uid"},"write":["bagian","modul","peserta","ujian","soal","hasil","sertifikat","materi"]},
  "mahasiswa":{"read":{"bagian":"*","modul":"*","ujian":"*","hasil":"peserta_id=pid","sertifikat":"peserta_id=pid","peserta":"id=pid","pengguna":"id=uid"},"write":[]}}
 '''
 # Akun tunggal lama (opsional, untuk aplikasi lain): isi ADMIN_USER dan ADMIN_PASS lewat secret bila masih perlu.
