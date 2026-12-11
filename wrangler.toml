@@ -1,14 +1,14 @@
-name = "cf-api"
+name = "api"
 main = "index.js"
 compatibility_date = "2024-09-23"
 
 [vars]
 JWT_SECRET     = "ganti-dengan-secret-panjang-dan-kuat"
-ALLOWED_TABLES = "users,products,orders"
+ALLOWED_TABLES = "pengguna,bagian,modul,peserta,ujian,soal,hasil,sertifikat"
 ADMIN_USER     = "admin"
 ADMIN_PASS     = "rahasia123"
 
 [[d1_databases]]
 binding      = "DB"
-database_name = "cf-api"
-database_id   = "003854de-0497-4c79-b2a0-e8f6a28daffb"
+database_name = "ocw"
+database_id   = "0b6678bb-0b56-4fa8-b6fd-0373e223ef4d"
