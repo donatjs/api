@@ -1,9 +1,10 @@
 -- skema.sql — Cloudflare D1 untuk OCW-PBO
--- Sumber: ocw.data.js (versi dataset 2026-12-11a), dikonversi otomatis dari helper _T (dataset.js).
+-- Sumber: ocw.data.js (versi dataset 2026-12-11b), dikonversi otomatis dari helper _T (dataset.js).
 -- Terapkan:
 --   wrangler d1 execute ocw --remote --file=./skema.sql      (produksi)
 --   wrangler d1 execute ocw --local  --file=./skema.sql      (lokal)
 -- Aturan konversi: id = INTEGER PRIMARY KEY AUTOINCREMENT (API memakai kolom "id");
+--   pengguna: kolom form "sandi" tidak ada di tabel; yang ada sandi_salt dan sandi_hash (diisi API).
 --   number -> NUMERIC, date -> TEXT (YYYY-MM-DD), option -> TEXT + CHECK, ref -> INTEGER + FOREIGN KEY.
 --   pengguna.peserta_id boleh NULL (admin/dosen) dan sengaja tanpa FOREIGN KEY: form kit mengirim '' untuk ref kosong.
 -- Nama tabel sama dengan nama tabel di dataset/config.js (appModul.tb), tanpa awalan.
@@ -16,6 +17,8 @@ CREATE TABLE IF NOT EXISTS pengguna (
   email TEXT NOT NULL DEFAULT '' UNIQUE,
   peran TEXT NOT NULL DEFAULT 'admin' CHECK (peran IN ('admin', 'dosen', 'mahasiswa')),
   peserta_id INTEGER DEFAULT NULL,
+  sandi_salt TEXT NOT NULL DEFAULT '',
+  sandi_hash TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'Aktif' CHECK (status IN ('Aktif', 'Nonaktif')),
   keterangan TEXT NOT NULL DEFAULT ''
 );
@@ -106,12 +109,14 @@ CREATE INDEX IF NOT EXISTS idx_sertifikat_peserta_id ON sertifikat(peserta_id);
 CREATE INDEX IF NOT EXISTS idx_sertifikat_ujian_id ON sertifikat(ujian_id);
 
 -- ─────────────────────────────────────────────
--- Data contoh (2 record per tabel, dari ocw.data.js). Hapus bagian ini untuk produksi.
+-- Data contoh (dari ocw.data.js; pengguna = 3 akun, satu per peran, password sudah di-hash PBKDF2).
+-- GANTI password ketiga akun lewat halaman Pengguna setelah login pertama. Hapus bagian ini untuk produksi.
 -- ─────────────────────────────────────────────
 
 -- pengguna
-INSERT OR IGNORE INTO pengguna (id, nama, email, peran, peserta_id, status, keterangan) VALUES (1, 'Administrator', 'admin@example.com', 'admin', NULL, 'Aktif', '');
-INSERT OR IGNORE INTO pengguna (id, nama, email, peran, peserta_id, status, keterangan) VALUES (2, 'Budi Santoso', 'budi@example.com', 'mahasiswa', 1, 'Aktif', '');
+INSERT OR IGNORE INTO pengguna (id, nama, email, peran, peserta_id, sandi_salt, sandi_hash, status, keterangan) VALUES (1, 'Administrator', 'admin@example.com', 'admin', NULL, 'f79bcbfc9d3c098beac6f793c211e01c', '8dfaf9fef72882b7f5f1aa6840dc4bcca0f5f4105e21c9d2433037535ba9d32b', 'Aktif', '');
+INSERT OR IGNORE INTO pengguna (id, nama, email, peran, peserta_id, sandi_salt, sandi_hash, status, keterangan) VALUES (2, 'Dosen Pengampu', 'dosen@example.com', 'dosen', NULL, 'dccf64770bdd03dee12f730fe35de31d', 'adc36ab249de15d2a939538c74ba4f6c0f755dce4c34a26f7e5a26c4f8f34a6f', 'Aktif', '');
+INSERT OR IGNORE INTO pengguna (id, nama, email, peran, peserta_id, sandi_salt, sandi_hash, status, keterangan) VALUES (3, 'Budi Santoso', 'budi@example.com', 'mahasiswa', 1, '83aeb338c68b0deda4a78a635b717599', 'b6de9dccda887fd12729ff40f3b11a409d06d7039251a49556a57b62628f1fb2', 'Aktif', '');
 
 -- bagian
 INSERT OR IGNORE INTO bagian (id, kode, nama, urutan, status, keterangan) VALUES (1, 'B1', 'Fondasi OOP', 1, 'Aktif', '');

@@ -6,7 +6,7 @@
  * Output : JSON
  *
  * Routing pattern:
- *   POST   /auth/login          → dapat token
+ *   POST   /auth/login          → dapat token (body: {email, password}; peran dari tabel pengguna)
  *   GET    /:table              → list semua baris
  *   GET    /:table/:id          → satu baris
  *   POST   /:table              → insert baris baru
@@ -15,7 +15,8 @@
  *
  * Config wajib di wrangler.toml:
  *   [vars]
- *   JWT_SECRET   = "ganti-dengan-secret-kuat"
+ *   (JWT_SECRET: wrangler secret put JWT_SECRET)
+ *   ACL, HIDDEN_COLS, USER_TABLE: lihat bagian 4 dan 6
  *   ALLOWED_TABLES = "users,products,orders"   ← whitelist tabel
  *
  *   [[d1_databases]]
@@ -88,7 +89,7 @@ async function authenticate(request, secret) {
 }
 
 // ─────────────────────────────────────────────
-// 4. WHITELIST GUARD
+// 4. WHITELIST GUARD, PASSWORD, ACL PER PERAN
 // ─────────────────────────────────────────────
 
 function allowedTable(table, env) {
@@ -96,16 +97,73 @@ function allowedTable(table, env) {
   return tables.includes(table);
 }
 
+const list = (s) => (s || "").split(",").map(t => t.trim()).filter(Boolean);
+
+// Hash password: PBKDF2-SHA256, 100.000 iterasi (batas Workers), salt acak per akun. Disimpan sebagai hex.
+const toHex = (buf) => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+const newSalt = () => toHex(crypto.getRandomValues(new Uint8Array(16)));
+
+async function hashPassword(password, saltHex) {
+  const key  = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: encoder.encode(saltHex), iterations: 100000 }, key, 256);
+  return toHex(bits);
+}
+
+function safeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/**
+ * ACL per peran (env.ACL, JSON). Tanpa ACL: semua pengguna yang login boleh semuanya (perilaku lama).
+ *   "admin": "*"
+ *   "dosen": { "read": { "*": "*", "pengguna": "id=uid" }, "write": ["tabel1", "tabel2"] }
+ * Aturan baca per tabel: "*" = semua baris; "kolom=uid" atau "kolom=pid" = hanya baris yang kolomnya
+ * sama dengan id pengguna (uid) atau id peserta tertaut (pid) milik token. Tabel tanpa aturan = ditolak.
+ * Hasil: null (ditolak) | "*" | { col, val }
+ */
+function access(env, user, table, op) {
+  let acl = null;
+  try { acl = env.ACL ? JSON.parse(env.ACL) : null; } catch { return null; }
+  if (!acl) return "*";
+  const r = acl[user.role];
+  if (!r) return null;
+  if (r === "*") return "*";
+  if (op === "write") return r.write === "*" || (Array.isArray(r.write) && r.write.includes(table)) ? "*" : null;
+  const rd = r.read;
+  if (rd === "*") return "*";
+  const v = rd && (table in rd ? rd[table] : rd["*"]);
+  if (!v) return null;
+  if (v === "*") return "*";
+  const [col, claim] = String(v).split("=");
+  const val = user[claim];
+  return val == null || val === "" ? null : { col, val };
+}
+
+const SQL_ERR = /CHECK|UNIQUE|FOREIGN KEY|NOT NULL|constraint/i;
+
 // ─────────────────────────────────────────────
 // 5. QUERY BUILDER — GENERIK UNTUK SEMUA TABEL
+//    Nama kolom selalu divalidasi terhadap skema tabel (PRAGMA) sebelum masuk SQL.
 // ─────────────────────────────────────────────
 
 const db = {
-  /** SELECT * FROM :table WHERE id = ? */
-  async findOne(d1, table, id) {
+  /** Daftar kolom tabel (tabel sudah lolos whitelist) */
+  async columns(d1, table) {
+    const { results } = await d1.prepare(`PRAGMA table_info(${table})`).all();
+    return results.map(c => c.name);
+  },
+
+  /** SELECT * FROM :table WHERE id = ? [AND kolom = ?] */
+  async findOne(d1, table, id, where = {}) {
+    const keys = Object.keys(where);
+    const extra = keys.map(k => ` AND ${k} = ?`).join("");
     const { results } = await d1.prepare(
-      `SELECT * FROM ${table} WHERE id = ? LIMIT 1`
-    ).bind(id).all();
+      `SELECT * FROM ${table} WHERE id = ?${extra} LIMIT 1`
+    ).bind(id, ...Object.values(where)).all();
     return results[0] ?? null;
   },
 
@@ -157,6 +215,10 @@ const db = {
 
 // ─────────────────────────────────────────────
 // 6. ROUTE HANDLER: AUTH
+//    Login memakai tabel pengguna (env.USER_TABLE, bawaan "pengguna"): email + password.
+//    Token memuat peran (role), id pengguna (uid), dan id peserta tertaut (pid).
+//    Bila tabel pengguna tidak ada / email tidak ditemukan, jatuh ke akun tunggal
+//    ADMIN_USER + ADMIN_PASS (hanya aktif bila keduanya diisi) agar aplikasi lain tetap jalan.
 // ─────────────────────────────────────────────
 
 async function handleAuth(request, env) {
@@ -164,20 +226,42 @@ async function handleAuth(request, env) {
     return err("Method not allowed", 405);
 
   const body = await request.json().catch(() => ({}));
-  const { username, password } = body;
+  const rawUser  = String(body.email ?? body.username ?? "").trim();
+  const password = String(body.password ?? "");
+  if (!rawUser || !password) return err("Email dan password wajib diisi", 400);
 
-  // ⚠️  Ganti logika ini dengan query D1 ke tabel users kamu
-  //     Contoh sederhana: cek env variable saja (untuk demo)
-  const validUser = username === env.ADMIN_USER && password === env.ADMIN_PASS;
-  if (!validUser) return err("Invalid credentials", 401);
+  const userTable = env.USER_TABLE || "pengguna";
+  if (allowedTable(userTable, env)) {
+    let row = null;
+    try {
+      row = await env.DB.prepare(
+        `SELECT id, nama, email, peran, peserta_id, status, sandi_salt, sandi_hash
+           FROM ${userTable} WHERE lower(email) = ? LIMIT 1`
+      ).bind(rawUser.toLowerCase()).first();
+    } catch { row = null; }
 
-  const token = await createToken({ sub: username, role: "admin" }, env.JWT_SECRET);
-  return ok({ token });
+    if (row) {
+      const h  = await hashPassword(password, row.sandi_salt || "");
+      const valid = row.sandi_hash && safeEqual(h, row.sandi_hash) && row.status === "Aktif";
+      if (!valid) return err("Invalid credentials", 401);
+      const token = await createToken(
+        { sub: row.email, role: row.peran, uid: row.id, pid: row.peserta_id ?? null }, env.JWT_SECRET);
+      return ok({ token, user: { id: row.id, nama: row.nama, email: row.email, peran: row.peran, peserta_id: row.peserta_id ?? null } });
+    }
+  }
+
+  if (env.ADMIN_USER && env.ADMIN_PASS && rawUser === env.ADMIN_USER && password === env.ADMIN_PASS) {
+    const token = await createToken({ sub: rawUser, role: "admin" }, env.JWT_SECRET);
+    return ok({ token, user: { nama: rawUser, email: rawUser, peran: "admin" } });
+  }
+  return err("Invalid credentials", 401);
 }
 
 // ─────────────────────────────────────────────
 // 7. ROUTE HANDLER: CRUD GENERIK
 // ─────────────────────────────────────────────
+
+const PASS_RE = /^(?=.*[A-Za-z])(?=.*\d).{8,}$/;
 
 async function handleCrud(request, env, table, id) {
   if (!allowedTable(table, env))
@@ -187,35 +271,66 @@ async function handleCrud(request, env, table, id) {
   if (!user) return noAuth();
 
   const method = request.method;
+  const rule = access(env, user, table, method === "GET" ? "read" : "write");
+  if (!rule) return err("Forbidden", 403);
+  const where = rule === "*" ? {} : { [rule.col]: rule.val };
+
+  const hidden = list(env.HIDDEN_COLS);
+  const cols   = await db.columns(env.DB, table);
+  const strip  = (row) => { if (row) for (const h of hidden) delete row[h]; return row; };
+
+  // validasi isi body: hanya kolom nyata, bukan kolom tersembunyi; "sandi" → hash (tabel pengguna saja)
+  const prepare = async (body, creating) => {
+    delete body.id;
+    for (const k of Object.keys(body)) {
+      if (!cols.includes(k) && !(k === "sandi" && table === (env.USER_TABLE || "pengguna"))) return `Kolom tidak dikenal: ${k}`;
+      if (hidden.includes(k)) return `Kolom tidak dikenal: ${k}`;
+    }
+    if (table === (env.USER_TABLE || "pengguna")) {
+      const sandi = body.sandi;
+      delete body.sandi;
+      if (sandi !== undefined && sandi !== null && sandi !== "") {
+        if (!PASS_RE.test(String(sandi))) return "Password minimal 8 karakter, berisi huruf dan angka";
+        body.sandi_salt = newSalt();
+        body.sandi_hash = await hashPassword(String(sandi), body.sandi_salt);
+      } else if (creating) return "Password wajib diisi untuk pengguna baru";
+    }
+    return null;
+  };
 
   // LIST
   if (method === "GET" && !id) {
     const url    = new URL(request.url);
-    const page   = url.searchParams.get("page")    || 1;
-    const limit  = url.searchParams.get("limit")   || 20;
-    const order  = url.searchParams.get("orderBy") || "id";
+    const page   = Math.max(1, parseInt(url.searchParams.get("page"), 10) || 1);
+    const limit  = Math.min(1000, Math.max(1, parseInt(url.searchParams.get("limit"), 10) || 20));
+    const orderQ = url.searchParams.get("orderBy") || "id";
+    const order  = cols.includes(orderQ) && !hidden.includes(orderQ) ? orderQ : "id";
     const dir    = (url.searchParams.get("dir") || "ASC").toUpperCase() === "DESC" ? "DESC" : "ASC";
-    const result = await db.findAll(env.DB, table, { orderBy: order, dir, page, limit });
-    return ok(result.rows, { total: result.total, page: result.page, limit: result.limit });
+    const result = await db.findAll(env.DB, table, { where, orderBy: order, dir, page, limit });
+    return ok(result.rows.map(strip), { total: result.total, page: result.page, limit: result.limit });
   }
 
   // DETAIL
   if (method === "GET" && id) {
-    const row = await db.findOne(env.DB, table, id);
-    return row ? ok(row) : notFound();
+    const row = await db.findOne(env.DB, table, id, where);
+    return row ? ok(strip(row)) : notFound();
   }
 
   // CREATE
   if (method === "POST") {
     const body = await request.json().catch(() => ({}));
     if (!Object.keys(body).length) return err("Body tidak boleh kosong");
+    const bad = await prepare(body, true);
+    if (bad) return err(bad);
     const newId = await db.insert(env.DB, table, body);
     return ok({ id: newId }, { status: 201 });
   }
 
   // UPDATE
   if (method === "PUT" && id) {
-    const body    = await request.json().catch(() => ({}));
+    const body = await request.json().catch(() => ({}));
+    const bad = await prepare(body, false);
+    if (bad) return err(bad);
     const changed = await db.update(env.DB, table, id, body);
     return changed ? ok({ updated: true }) : notFound();
   }
@@ -272,6 +387,9 @@ export default {
         },
       });
 
+    if (!env.JWT_SECRET)
+      return withCors(err("JWT_SECRET belum diatur (wrangler secret put JWT_SECRET)", 500));
+
     const url   = new URL(request.url);
     const route = parseRoute(url.pathname);
 
@@ -285,7 +403,9 @@ export default {
         response = notFound("Endpoint tidak ditemukan");
     } catch (e) {
       console.error(e);
-      response = err("Internal server error", 500);
+      response = SQL_ERR.test(String(e && e.message))
+        ? err("Data melanggar aturan database: " + e.message, 409)
+        : err("Internal server error", 500);
     }
 
     return withCors(response);

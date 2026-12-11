@@ -2,13 +2,24 @@ name = "api"
 main = "index.js"
 compatibility_date = "2024-09-23"
 
+# JWT_SECRET sengaja TIDAK di sini. Isi sekali dengan:  wrangler secret put JWT_SECRET
+# (Worker menolak semua request bila JWT_SECRET belum diatur.)
+
 [vars]
-JWT_SECRET     = "ganti-dengan-secret-panjang-dan-kuat"
 ALLOWED_TABLES = "pengguna,bagian,modul,peserta,ujian,soal,hasil,sertifikat"
-ADMIN_USER     = "admin"
-ADMIN_PASS     = "rahasia123"
+# Login: POST /auth/login {email, password} membaca tabel ini (kolom email, peran, peserta_id, status, sandi_salt, sandi_hash)
+USER_TABLE     = "pengguna"
+# Kolom yang tidak pernah dikirim ke klien dan tidak boleh ditulis langsung (password diisi lewat field "sandi")
+HIDDEN_COLS    = "sandi_salt,sandi_hash"
+# Hak akses per peran, ditegakkan di server. "kolom=uid|pid" = hanya baris milik akun (uid = id pengguna, pid = id peserta tertaut)
+ACL = '''
+{"admin":"*",
+ "dosen":{"read":{"*":"*","pengguna":"id=uid"},"write":["bagian","modul","peserta","ujian","soal","hasil","sertifikat"]},
+ "mahasiswa":{"read":{"bagian":"*","modul":"*","ujian":"*","hasil":"peserta_id=pid","sertifikat":"peserta_id=pid","peserta":"id=pid","pengguna":"id=uid"},"write":[]}}
+'''
+# Akun tunggal lama (opsional, untuk aplikasi lain): isi ADMIN_USER dan ADMIN_PASS lewat secret bila masih perlu.
 
 [[d1_databases]]
-binding      = "DB"
+binding       = "DB"
 database_name = "ocw"
 database_id   = "0b6678bb-0b56-4fa8-b6fd-0373e223ef4d"
