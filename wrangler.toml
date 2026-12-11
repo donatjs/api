@@ -14,6 +14,9 @@ routes = [
 ALLOWED_TABLES = "pengguna,bagian,modul,peserta,ujian,soal,hasil,sertifikat"
 # Login: POST /auth/login {email, password} membaca tabel ini (kolom email, peran, peserta_id, status, sandi_salt, sandi_hash)
 USER_TABLE     = "pengguna"
+# Pendaftaran mandiri (POST /daftar): "1" = buka, "0" = tutup. MAKS_COBA = batas percobaan ujian per peserta.
+DAFTAR_TERBUKA = "1"
+MAKS_COBA      = "3"
 # Kolom yang tidak pernah dikirim ke klien dan tidak boleh ditulis langsung (password diisi lewat field "sandi")
 HIDDEN_COLS    = "sandi_salt,sandi_hash"
 # Hak akses per peran, ditegakkan di server. "kolom=uid|pid" = hanya baris milik akun (uid = id pengguna, pid = id peserta tertaut)
