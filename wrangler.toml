@@ -1,0 +1,14 @@
+name = "cf-api"
+main = "index.js"
+compatibility_date = "2024-09-23"
+
+[vars]
+JWT_SECRET     = "ganti-dengan-secret-panjang-dan-kuat"
+ALLOWED_TABLES = "users,products,orders"
+ADMIN_USER     = "admin"
+ADMIN_PASS     = "rahasia123"
+
+[[d1_databases]]
+binding      = "DB"
+database_name = "cf-api"
+database_id   = "003854de-0497-4c79-b2a0-e8f6a28daffb"
